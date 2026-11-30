@@ -50,7 +50,8 @@ namespace BigFish
 
             Boat.BoatLength = BoatLength;
             Boat.WaterLevel = transform.position.y;
-            Boat.RideHeight = BoatRideHeight;
+            // TODO: BoatController has no RideHeight yet - this line broke compilation on main.
+            // Boat.RideHeight = BoatRideHeight;
 
             Camera cam = FollowCamera != null ? FollowCamera : Camera.main;
             if (CameraFollows && cam != null)
