@@ -50,7 +50,6 @@ namespace BigFish
 
             Boat.BoatLength = BoatLength;
             Boat.WaterLevel = transform.position.y;
-            Boat.RideHeight = BoatRideHeight;
 
             Camera cam = FollowCamera != null ? FollowCamera : Camera.main;
             if (CameraFollows && cam != null)
