@@ -198,6 +198,12 @@ namespace BigFish
             if (shader == null)
                 shader = Shader.Find("Particles/Standard Unlit");
 
+            if (shader == null)
+            {
+                Debug.LogWarning("MakeParticleMaterial: Both particle shaders were stripped in this build! Falling back to Sprites/Default.");
+                shader = Shader.Find("Sprites/Default");
+            }
+
             var mat = new Material(shader);
             mat.color = c;
             return mat;
