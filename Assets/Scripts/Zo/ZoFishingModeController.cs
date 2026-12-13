@@ -28,6 +28,14 @@ namespace BigFish
         [Tooltip("Any ZoCatchMinigame. Swap this to use a different catch UI. Empty = bites always catch.")]
         [SerializeField] ZoCatchMinigame catchMinigame;
 
+        [Header("Catches")]
+        [Tooltip("Caught fish are put in this PlayerManager's hold. Auto-found if left empty.")]
+        [SerializeField] PlayerManager playerManager;
+        [Tooltip("Zo's ecosystem picks which fish bite and loses a fish when you catch one. Auto-found if left empty.")]
+        [SerializeField] Zo_EcosystemManager ecosystem;
+        [Tooltip("Swap fish from the FishingSystem's catch table for fish the market buys (cod, mackerel, ...). Junk like boots is left alone.")]
+        [SerializeField] bool useMarketSpecies = true;
+
         [Header("Input")]
         [Tooltip("Cast / reel in / minigame action. Left click also works (FishingSystem's confirm input).")]
         [SerializeField] InputAction castAction = new InputAction("Cast", InputActionType.Button, "<Keyboard>/space");
@@ -126,9 +134,22 @@ namespace BigFish
                 fishingSystem = FindAnyObjectByType<FishingSystem>();
             if (boatSpawner == null)
                 boatSpawner = FindAnyObjectByType<BoatSpawner>();
+            if (fishingCamera == null && boatSpawner != null)
+                fishingCamera = boatSpawner.FollowCamera;
+            if (fishingCamera == null)
+                fishingCamera = Camera.main;
 
             if (fishingCamera != null)
+            {
                 _defaultFov = fishingCamera.fieldOfView;
+                DrawFishingCameraOnTop();
+            }
+
+            var spawners = FindObjectsByType<BoatSpawner>();
+            if (spawners.Length > 1)
+                Debug.LogWarning($"[ZoFishing] There are {spawners.Length} BoatSpawners in the scene, so there are " +
+                                 "several boats and cameras. Delete the extra one(s) and keep the one this rig uses: " +
+                                 $"'{(boatSpawner != null ? boatSpawner.name : "none")}'.", this);
 
             if (rod != null)
                 rod.Build();
@@ -219,7 +240,7 @@ namespace BigFish
                 return;
 
             _pendingBite = true;
-            _pendingFish = info;
+            _pendingFish = useMarketSpecies ? ToMarketFish(info) : info;
         }
 
         void HandleMinigameFinished(bool caught)
@@ -235,18 +256,190 @@ namespace BigFish
             else if (!minigameShowsCard)
                 ShowMessage(caught ? $"You caught: {_hookedFish.DisplayName}!" : "It got away...");
             if (caught)
+            {
                 Debug.Log($"[ZoFishing] Caught {_hookedFish.DisplayName} ({_hookedFish.Id})", this);
+                AddToHold(_hookedFish);
+            }
 
             StartReel(caught);
         }
 
-        void BeginFishingMode()
+        // ==============================
+        // CATCHES -> HOLD
+        // ==============================
+
+        /// <summary>Puts a caught fish in the player's hold so it can be sold at the market.</summary>
+        void AddToHold(CatchInfo fish)
+        {
+            if (playerManager == null)
+                playerManager = FindAnyObjectByType<PlayerManager>();
+
+            if (playerManager == null)
+            {
+                Debug.LogWarning("[ZoFishing] No PlayerManager in the scene, so the catch wasn't stored.", this);
+                return;
+            }
+
+            CatchProcessResult result = playerManager.SubmitCatch(fish, System.Guid.NewGuid().ToString("N"));
+            bool stored = result.Accepted || result.Status == CatchProcessStatus.Deferred;
+            if (!stored)
+            {
+                ShowMessage(string.IsNullOrEmpty(result.Reason) ? "Couldn't keep the catch." : result.Reason);
+                return;
+            }
+
+            // Let Zo's systems know a fish left the water.
+            if (TryGetSpecies(fish.Id, out Species species))
+            {
+                if (FindEcosystem() is Zo_EcosystemManager eco && eco.Regions != null)
+                    eco.Harvest(CurrentRegion(eco), species);
+
+                var market = FindAnyObjectByType<Zo_MarketSystem>();
+                if (market != null)
+                    market.SpeciesCaught.Add(species);
+            }
+        }
+
+        /// <summary>
+        /// Turns a fish from the FishingSystem's catch table into one the market buys.
+        /// Uses Zo's ecosystem to decide what bites if there is one; otherwise picks at random,
+        /// with rare fish less likely. Junk (not a fish) and fish the market already buys are unchanged.
+        /// </summary>
+        CatchInfo ToMarketFish(CatchInfo info)
+        {
+            if (info.Kind != CatchKind.Entity || TryGetSpecies(info.Id, out _))
+                return info;
+
+            SpeciesDef def = SpeciesDef.Get(PickMarketSpecies());
+            return new CatchInfo { Kind = CatchKind.Entity, Id = def.Id, DisplayName = def.Name };
+        }
+
+        Species PickMarketSpecies()
+        {
+            // 1) Ask the ecosystem what's actually alive here.
+            Zo_EcosystemManager eco = FindEcosystem();
+            if (eco != null && eco.Regions != null && eco.Regions.Length > 0)
+            {
+                if (eco.RollBite(CurrentRegion(eco), BaitKind.None, out Species bitten, out _))
+                    return bitten;
+            }
+
+            // 2) No ecosystem (or nothing bit): random pick, common fish more likely, no trap-only fish.
+            float total = 0f;
+            foreach (SpeciesDef def in SpeciesDef.All)
+                if (!def.TrapOnly) total += Mathf.Lerp(1f, 0.18f, def.Difficulty);
+
+            float roll = Random.value * total;
+            foreach (SpeciesDef def in SpeciesDef.All)
+            {
+                if (def.TrapOnly) continue;
+                roll -= Mathf.Lerp(1f, 0.18f, def.Difficulty);
+                if (roll <= 0f) return def.Species;
+            }
+            return Species.Mackerel;
+        }
+
+        /// <summary>The region the boat is in, or the first region the player owns if it's outside all of them.</summary>
+        RegionState CurrentRegion(Zo_EcosystemManager eco)
         {
             if (Boat != null)
-                Boat.Anchored = true; // WASD no longer moves the boat
+            {
+                RegionState here = eco.RegionAt(Boat.transform.position);
+                if (here != null) return here;
+            }
 
-            if (boatSpawner != null)
-                boatSpawner.enabled = false; // take the camera away from the follow cam
+            foreach (RegionState region in eco.Regions)
+                if (region.Owned) return region;
+
+            return eco.Regions[0];
+        }
+
+        Zo_EcosystemManager FindEcosystem()
+        {
+            if (ecosystem == null)
+                ecosystem = FindAnyObjectByType<Zo_EcosystemManager>();
+            return ecosystem;
+        }
+
+        static bool TryGetSpecies(string id, out Species species)
+        {
+            foreach (SpeciesDef def in SpeciesDef.All)
+            {
+                if (def.Id == id)
+                {
+                    species = def.Species;
+                    return true;
+                }
+            }
+            species = default;
+            return false;
+        }
+
+        /// <summary>
+        /// If another camera has the same or higher depth, Unity may draw it over this one,
+        /// and the fishing camera's movement can't be seen. Put the fishing camera on top.
+        /// </summary>
+        void DrawFishingCameraOnTop()
+        {
+            float highestOther = float.MinValue;
+            foreach (Camera cam in FindObjectsByType<Camera>())
+            {
+                if (cam != fishingCamera && cam.enabled && cam.targetTexture == null)
+                    highestOther = Mathf.Max(highestOther, cam.depth);
+            }
+
+            if (highestOther != float.MinValue && fishingCamera.depth <= highestOther)
+                fishingCamera.depth = highestOther + 1f;
+        }
+
+        // Follow cams we switched off while fishing, so we can switch them back on afterwards.
+        readonly System.Collections.Generic.List<BoatSpawner> _pausedSpawners =
+            new System.Collections.Generic.List<BoatSpawner>();
+
+        /// <summary>
+        /// Stops every boat follow-cam and anchors every boat. With only one spawner this
+        /// is just our own; if there are extras, they'd otherwise keep pulling the camera
+        /// back behind their boat every frame and the fishing camera would never get to the front.
+        /// </summary>
+        void PauseAllBoats()
+        {
+            // (The list is only cleared once they're switched back on, so re-entering
+            //  fishing mid-transition can't lose track of a spawner we turned off.)
+            foreach (BoatSpawner spawner in FindObjectsByType<BoatSpawner>())
+            {
+                if (spawner.Boat != null)
+                    spawner.Boat.Anchored = true; // WASD no longer moves the boat
+
+                if (spawner.enabled)
+                {
+                    spawner.enabled = false; // take the camera away from the follow cam
+                    _pausedSpawners.Add(spawner);
+                }
+            }
+        }
+
+        void UnanchorAllBoats()
+        {
+            foreach (BoatSpawner spawner in FindObjectsByType<BoatSpawner>())
+            {
+                if (spawner.Boat != null)
+                    spawner.Boat.Anchored = false;
+            }
+        }
+
+        void ResumePausedSpawners()
+        {
+            foreach (BoatSpawner spawner in _pausedSpawners)
+            {
+                if (spawner != null)
+                    spawner.enabled = true; // hand the camera back to the follow cam
+            }
+            _pausedSpawners.Clear();
+        }
+
+        void BeginFishingMode()
+        {
+            PauseAllBoats();
 
             Cursor.lockState = CursorLockMode.Locked;
             Cursor.visible = false;
@@ -265,8 +458,7 @@ namespace BigFish
 
             _pendingBite = false;
 
-            if (Boat != null)
-                Boat.Anchored = false;
+            UnanchorAllBoats();
 
             Cursor.lockState = CursorLockMode.None;
             Cursor.visible = true;
@@ -284,10 +476,54 @@ namespace BigFish
             if (_transition != null)
                 StopCoroutine(_transition);
 
+            _transition = null;
+
             if (fishingCamera == null)
                 return;
 
+            // Coroutines can't run on an inactive object. This happens when the object is being
+            // switched off (e.g. stopping Play mode), and FishingSystem ends fishing as it shuts down.
+            // Skip the animation and jump straight to the end instead.
+            if (!isActiveAndEnabled)
+            {
+                SetMode(mode);
+                SnapCameraToEnd(mode == Mode.Entering);
+                FinishTransition(mode == Mode.Entering);
+                return;
+            }
+
             _transition = StartCoroutine(Transition(mode));
+        }
+
+        /// <summary>Puts the camera exactly where the transition would have ended.</summary>
+        void SnapCameraToEnd(bool entering)
+        {
+            Vector3 pos;
+            Quaternion rot;
+            if (entering)
+                GetFishingPose(out pos, out rot);
+            else
+                GetFollowPose(out pos, out rot);
+
+            fishingCamera.transform.SetPositionAndRotation(pos, rot);
+        }
+
+        /// <summary>What happens once the camera has arrived (animated or snapped).</summary>
+        void FinishTransition(bool entering)
+        {
+            fishingCamera.fieldOfView = entering ? fishingFieldOfView : _defaultFov;
+            _transition = null;
+
+            if (entering)
+            {
+                SetFishingVisualsVisible(true);
+                SetMode(Mode.Idle);
+            }
+            else
+            {
+                SetMode(Mode.Following);
+                ResumePausedSpawners();
+            }
         }
 
         IEnumerator Transition(Mode mode)
@@ -318,20 +554,7 @@ namespace BigFish
                 yield return null;
             }
 
-            fishingCamera.fieldOfView = toFov;
-            _transition = null;
-
-            if (entering)
-            {
-                SetFishingVisualsVisible(true);
-                SetMode(Mode.Idle);
-            }
-            else
-            {
-                SetMode(Mode.Following);
-                if (boatSpawner != null)
-                    boatSpawner.enabled = true; // hand the camera back to the follow cam
-            }
+            FinishTransition(entering);
         }
 
         void GetFishingPose(out Vector3 pos, out Quaternion rot)

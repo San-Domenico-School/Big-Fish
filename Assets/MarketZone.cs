@@ -53,6 +53,17 @@ public class MarketZone : MonoBehaviour
         _boat = null;
     }
 
+    // Draw the zone in the Scene view so it's easy to see and resize.
+    void OnDrawGizmos()
+    {
+        if (!TryGetComponent(out BoxCollider box)) return;
+        Gizmos.matrix = transform.localToWorldMatrix;
+        Gizmos.color = new Color(1f, 0.8f, 0.2f, 0.12f);
+        Gizmos.DrawCube(box.center, box.size);
+        Gizmos.color = new Color(1f, 0.8f, 0.2f, 0.9f);
+        Gizmos.DrawWireCube(box.center, box.size);
+    }
+
     void OnDisable()
     {
         if (_boatColliders.Count == 0) return;

@@ -12,16 +12,23 @@ using BigFish;
 /// Built entirely in code with UIKit, so just drop this on any GameObject in the scene.
 ///
 /// UI ONLY. Whoever owns the dock trigger just calls Open() / Close() / Toggle().
-/// Reads prices from SufianS_EconomyManager and the hold from PlayerManager, and sells through
-/// EconomyManager.RequestTrade (it never changes money or inventory itself).
+/// Prices come from Zo_MarketSystem if one is in the scene; otherwise from SufianS_EconomyManager.
+/// The hold comes from PlayerManager. Sales always go through PlayerManager (directly when using
+/// Zo's market, or via EconomyManager.RequestTrade), so this never changes money or inventory itself.
 /// </summary>
 [DisallowMultipleComponent]
 [AddComponentMenu("UI/Market UI")]
 public class MarketUI : MonoBehaviour
 {
     [Header("References (auto-found if left empty)")]
+    [Tooltip("Zo's market. If there is one in the scene, prices and selling use it instead of the SufianS economy.")]
+    [SerializeField] Zo_MarketSystem zoMarket;
     [SerializeField] SufianS_EconomyManager economy;
     [SerializeField] PlayerManager player;
+
+    [Header("Zo Market")]
+    [Tooltip("How often (seconds) the open market re-reads Zo_MarketSystem's prices.")]
+    [Min(0.1f)] [SerializeField] float zoRefreshInterval = 0.5f;
 
     [Header("Look")]
     [SerializeField] string shopName = "Fish Market";
@@ -41,10 +48,11 @@ public class MarketUI : MonoBehaviour
     public bool IsOpen => _group != null && _group.alpha > 0.01f;
     public event Action Opened;
     public event Action Closed;
-    /// <summary>True while the boat is inside at least one MarketZone.</summary>
-    public bool canOpenMarket => _zonesInside > 0;
+    /// <summary>True while the boat is inside at least one MarketZone, or always if the scene has no MarketZone.</summary>
+    public bool canOpenMarket => _zonesInside > 0 || _noZonesInScene;
 
     int _zonesInside;
+    bool _noZonesInScene;
     BigFish.BoatController _dockedBoat;
     GameObject _promptRoot;
 
@@ -64,6 +72,13 @@ public class MarketUI : MonoBehaviour
     bool _dirty = true;
     CursorLockMode _prevLock;
     bool _prevCursorVisible;
+    float _zoRefreshTimer;
+
+    /// <summary>True when prices and selling come from Zo_MarketSystem.</summary>
+    bool UsingZoMarket => zoMarket != null;
+
+    /// <summary>True if there is something that can actually buy fish.</summary>
+    bool CanSell => UsingZoMarket ? player != null : economy != null;
 
     class Row
     {
@@ -76,8 +91,27 @@ public class MarketUI : MonoBehaviour
 
     void Awake()
     {
-        if (economy == null) economy = FindFirstObjectByType<SufianS_EconomyManager>();
-        if (player == null) player = FindFirstObjectByType<PlayerManager>();
+        if (zoMarket == null) zoMarket = FindAnyObjectByType<Zo_MarketSystem>();
+        if (economy == null) economy = FindAnyObjectByType<SufianS_EconomyManager>();
+        if (player == null) player = FindAnyObjectByType<PlayerManager>();
+
+        // The market can't work without something setting prices and something holding the
+        // player's money and fish. If the scene is missing them, make default ones.
+        if (zoMarket == null && economy == null)
+        {
+            zoMarket = new GameObject("Zo Market System (auto)").AddComponent<Zo_MarketSystem>();
+            Debug.Log("MarketUI: no market in the scene, so it added a Zo_MarketSystem. " +
+                      "Add one to the scene yourself to keep it and change its settings.", zoMarket);
+        }
+        if (player == null)
+        {
+            player = new GameObject("Player Manager (auto)").AddComponent<PlayerManager>();
+            Debug.Log("MarketUI: no PlayerManager in the scene, so it added one (starts with $0 and 20 hold slots). " +
+                      "Add one to the scene yourself to keep it and change its settings.", player);
+        }
+
+        // Scenes without a dock trigger (e.g. UI test scenes) can open the market from anywhere.
+        _noZonesInScene = FindAnyObjectByType<MarketZone>(FindObjectsInactive.Include) == null;
         EnsureEventSystem();
         Build();
         SetVisible(false);
@@ -85,7 +119,8 @@ public class MarketUI : MonoBehaviour
 
     void OnEnable()
     {
-        if (economy != null)
+        // When Zo's market is in charge, ignore the SufianS economy's price updates.
+        if (economy != null && !UsingZoMarket)
         {
             economy.MarketUpdated += PresentMarket;
             economy.SpeciesPriceUpdated += PresentSpecies;
@@ -107,7 +142,14 @@ public class MarketUI : MonoBehaviour
 
     void Start()
     {
-        if (economy != null) PresentMarket(economy.GetMarketReport());
+        ReloadPrices();
+    }
+
+    /// <summary>Re-reads every price from whichever market is in use.</summary>
+    void ReloadPrices()
+    {
+        if (UsingZoMarket) PresentMarket(BuildZoReport());
+        else if (economy != null) PresentMarket(economy.GetMarketReport());
     }
 
     void Update()
@@ -126,7 +168,18 @@ public class MarketUI : MonoBehaviour
             if (_statusTimer <= 0f) _status.text = "";
         }
 
-        bool showPrompt = canOpenMarket && !IsOpen;
+        // Zo's prices change every frame with no events, so re-read them while the market is open.
+        if (IsOpen && UsingZoMarket)
+        {
+            _zoRefreshTimer -= Time.unscaledDeltaTime;
+            if (_zoRefreshTimer <= 0f)
+            {
+                _zoRefreshTimer = zoRefreshInterval;
+                ReloadPrices();
+            }
+        }
+
+        bool showPrompt = _zonesInside > 0 && !IsOpen;
         if (_promptRoot != null && _promptRoot.activeSelf != showPrompt) _promptRoot.SetActive(showPrompt);
         if (IsOpen && _dirty) Refresh();
     }
@@ -154,7 +207,8 @@ public class MarketUI : MonoBehaviour
     public void Open()
     {
         if (IsOpen) return;
-        if (economy != null) PresentMarket(economy.GetMarketReport());
+        ReloadPrices();
+        _zoRefreshTimer = zoRefreshInterval;
         _prevLock = Cursor.lockState;
         _prevCursorVisible = Cursor.visible;
         Cursor.lockState = CursorLockMode.None;
@@ -184,7 +238,9 @@ public class MarketUI : MonoBehaviour
     public void PresentMarket(MarketReport report)
     {
         _quotes = report.Species ?? Array.Empty<SpeciesQuote>();
-        foreach (var q in _quotes) PushHistory(q);
+        // Zo's market keeps its own week of history (filled in by BuildZoReport).
+        if (!UsingZoMarket)
+            foreach (var q in _quotes) PushHistory(q);
         if (_priceList != null && _rows.Count != _quotes.Length) BuildPriceRows();
         _dirty = true;
     }
@@ -210,46 +266,155 @@ public class MarketUI : MonoBehaviour
 
     void SellSpecies(string id, int count)
     {
-        if (economy == null || count <= 0) return;
-        var r = economy.RequestTrade(new TradeOrder
-        {
-            Kind = TransactionKind.Sale,
-            Category = PlayerItemCategory.Fish,
-            ItemId = id,
-            Quantity = count
-        });
-        if (r.Result.Succeeded)
-            ShowStatus($"Sold {count}x {NameOf(id)} for {UIKit.Money(r.TotalValue)}", UIKit.Good);
+        if (!CanSell || count <= 0) return;
+        if (TrySell(id, count, out int earned))
+            ShowStatus($"Sold {count}x {NameOf(id)} for {UIKit.Money(earned)}", UIKit.Good);
         _dirty = true;
     }
 
     void SellEverything()
     {
-        if (economy == null || player == null) return;
+        if (!CanSell || player == null) return;
         var fish = player.GetPlayerData().Fish ?? Array.Empty<ItemRecord>();
         int total = 0, sold = 0;
         foreach (var f in fish)
         {
             if (f.Count <= 0 || !IsOnMarket(f.Id)) continue;
-            var r = economy.RequestTrade(new TradeOrder
-            {
-                Kind = TransactionKind.Sale,
-                Category = PlayerItemCategory.Fish,
-                ItemId = f.Id,
-                Quantity = f.Count
-            });
-            if (r.Result.Succeeded) { total += r.TotalValue; sold += f.Count; }
+            if (TrySell(f.Id, f.Count, out int earned)) { total += earned; sold += f.Count; }
         }
         if (sold > 0) ShowStatus($"Sold {sold} fish for {UIKit.Money(total)}", UIKit.Good);
         else ShowStatus("Nothing in the hold to sell.", UIKit.Warn);
         _dirty = true;
     }
 
+    /// <summary>Sells fish through whichever market is in use. Returns true if the sale went through.</summary>
+    bool TrySell(string id, int count, out int earned)
+    {
+        earned = 0;
+
+        if (!UsingZoMarket)
+        {
+            var r = economy.RequestTrade(new TradeOrder
+            {
+                Kind = TransactionKind.Sale,
+                Category = PlayerItemCategory.Fish,
+                ItemId = id,
+                Quantity = count
+            });
+            if (!r.Result.Succeeded) return false;
+            earned = r.TotalValue;
+            return true;
+        }
+
+        // ---- Zo market ----
+        // 1) Ask Zo's market what these fish are worth (this includes the price drop from selling a lot).
+        if (!TryGetZoSpecies(id, out Species species)) return false;
+        List<CaughtFish> batch = MakeBatch(species, count);
+        int value = zoMarket.Quote(batch);
+
+        // 2) Have the PlayerManager take the fish out of the hold and add the money.
+        var result = player.CompleteTransaction(new TransactionRequest
+        {
+            TransactionId = Guid.NewGuid().ToString("N"),
+            Kind = TransactionKind.Sale,
+            Category = PlayerItemCategory.Fish,
+            ItemId = id,
+            DisplayName = NameOf(id),
+            Quantity = count,
+            TotalValue = value,
+            SlotCostPerUnit = 1
+        });
+
+        bool accepted = result.Succeeded || result.Status == TransactionStatus.Deferred;
+        if (!accepted)
+        {
+            ShowStatus(string.IsNullOrEmpty(result.Reason) ? "Sale failed." : result.Reason, UIKit.Bad);
+            return false;
+        }
+
+        // 3) Tell Zo's market the fish were sold, so prices react.
+        zoMarket.Sell(batch);
+        earned = value;
+        ReloadPrices();
+        return true;
+    }
+
+    // ================================================================ Zo market
+
+    /// <summary>Turns Zo_MarketSystem's prices into the price-board format this UI uses.</summary>
+    MarketReport BuildZoReport()
+    {
+        var quotes = new SpeciesQuote[SpeciesDef.Count];
+
+        for (int i = 0; i < SpeciesDef.Count; i++)
+        {
+            SpeciesDef def = SpeciesDef.All[i];
+            Species species = def.Species;
+            int price = zoMarket.ListedPrice(species);
+
+            quotes[i] = new SpeciesQuote
+            {
+                Id = def.Id,
+                DisplayName = def.Name,
+                BasePrice = def.BasePrice,
+                // Demand can swing from 0.55x to 1.75x the base price.
+                MinPrice = Mathf.Max(1, Mathf.RoundToInt(def.BasePrice * 0.55f)),
+                MaxPrice = Mathf.RoundToInt(def.BasePrice * 1.75f),
+                // The demand bar shows demand after any glut from the player's own selling.
+                Demand = zoMarket.Demand(species) * zoMarket.SupplyFactor(species),
+                Supply = 1f,
+                Price = price,
+                SellPrice = price,   // Zo's market pays the listed price
+            };
+
+            // Chart = the last week of daily prices, plus the price right now.
+            var history = new List<float>(zoMarket.History(species)) { price };
+            _history[def.Id] = history;
+        }
+
+        return new MarketReport { Species = quotes };
+    }
+
+    /// <summary>Finds Zo's Species for a fish id like "bluefin_tuna".</summary>
+    static bool TryGetZoSpecies(string id, out Species species)
+    {
+        foreach (SpeciesDef def in SpeciesDef.All)
+        {
+            if (def.Id == id)
+            {
+                species = def.Species;
+                return true;
+            }
+        }
+        species = default;
+        return false;
+    }
+
+    /// <summary>
+    /// A batch of fish for Zo's market. The hold doesn't record fish size yet,
+    /// so every fish is treated as fully grown.
+    /// </summary>
+    static List<CaughtFish> MakeBatch(Species species, int count)
+    {
+        var batch = new List<CaughtFish>(count);
+        for (int i = 0; i < count; i++)
+            batch.Add(new CaughtFish { Species = species, Maturity = 1f });
+        return batch;
+    }
+
+    /// <summary>What a stack of fish in the hold would sell for right now.</summary>
+    int HoldValue(string id, int count, SpeciesQuote quote)
+    {
+        if (UsingZoMarket && TryGetZoSpecies(id, out Species species))
+            return zoMarket.Quote(MakeBatch(species, count));
+        return quote.SellPrice * count;
+    }
+
     // ================================================================ build
 
     void EnsureEventSystem()
     {
-        if (FindFirstObjectByType<EventSystem>() != null) return;
+        if (FindAnyObjectByType<EventSystem>() != null) return;
         var es = new GameObject("EventSystem", typeof(EventSystem), typeof(InputSystemUIInputModule));
         es.transform.SetParent(null);
     }
@@ -328,8 +493,8 @@ public class MarketUI : MonoBehaviour
         _status = UIKit.Label(right, "Status", "", 12, UIKit.Good, TextAnchor.UpperCenter);
         UIKit.Place(_status.rectTransform, new Vector2(0f, 0f), new Vector2(16f, 14f), new Vector2(330f, 18f));
 
-        if (economy == null)
-            ShowStatus("No SufianS_EconomyManager in the scene.", UIKit.Bad, 9999f);
+        if (!UsingZoMarket && economy == null)
+            ShowStatus("No Zo_MarketSystem or SufianS_EconomyManager in the scene.", UIKit.Bad, 9999f);
         else if (player == null)
             ShowStatus("No PlayerManager in the scene.", UIKit.Bad, 9999f);
     }
@@ -441,7 +606,7 @@ public class MarketUI : MonoBehaviour
             string id = kv.Key;
             int n = kv.Value;
             bool listed = TryQuote(id, out var q);
-            int value = listed ? q.SellPrice * n : 0;
+            int value = listed ? HoldValue(id, n, q) : 0;
             if (listed) { quote += value; count += n; }
 
             var row = UIKit.Round(UIKit.Box(_holdList, "Hold_" + id, UIKit.Card), 6f).rectTransform;
@@ -456,13 +621,13 @@ public class MarketUI : MonoBehaviour
 
             var b = UIKit.Btn(row, "Sell", "SELL", () => SellSpecies(id, n), UIKit.BtnWood, 12);
             UIKit.Place((RectTransform)b.transform, new Vector2(1f, 0.5f), new Vector2(-6f, 0f), new Vector2(70f, 28f));
-            b.interactable = listed && economy != null;
+            b.interactable = listed && CanSell;
         }
 
         _breakdown.text = held.Count == 0 ? "Empty. Go catch something." : "";
         _quote.text = UIKit.Money(quote);
         _quoteSub.text = count > 0 ? $"{count} fish  -  selling a lot at once pushes prices down" : "";
-        _sellAllBtn.interactable = count > 0 && economy != null;
+        _sellAllBtn.interactable = count > 0 && CanSell;
     }
 
     // ================================================================ helpers
