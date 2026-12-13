@@ -2470,7 +2470,9 @@ MonoBehaviour:
   m_EditorClassIdentifier: 
   BoatPrefab: {fileID: 7349904891968964666, guid: 5ae6b61af3058432c8d2790eb312ec86, type: 3}
   BoatLength: 12
+  BoatRideHeight: 0
   CameraFollows: 1
+  FollowCamera: {fileID: 0}
   CameraOffset: {x: 0, y: 9, z: -20}
   CameraSmoothing: 4
 --- !u!4 &787820266
