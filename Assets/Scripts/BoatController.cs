@@ -13,8 +13,8 @@ namespace BigFish
     {
         [Header("Handling")]
         public float TurnRate = 62f;
-        public float Acceleration = 18f;
-        public float MaxSpeed = 36f;
+        public float Acceleration = 50f;
+        public float MaxSpeed = 50f;
         public float Drag = 1f;
 
         [Header("Water")]
